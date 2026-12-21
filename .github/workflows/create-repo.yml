@@ -1,0 +1,71 @@
+name: create-repo
+
+# 调度器在仓库派发次数达到上限时，从同账号一个正常仓库派发这里，新建一个替代仓库：
+# 复制本仓库的 launcher 与工作流，按模板生成新仓库自己的 sync-upstream，并给它写好同一个 POOL_TOKEN。
+# 只有仓库所有者能派发；PAT 只放在 Secret 里，不经过派发参数，日志里自动打码。
+run-name: create-repo-${{ inputs.name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: 新仓库名
+        required: true
+        type: string
+      upstream:
+        description: 新仓库同步的上游 owner/name
+        required: true
+        type: string
+      minute:
+        description: 新仓库 sync-upstream 每小时运行的分钟数
+        required: true
+        type: string
+
+concurrency:
+  group: create-repo-${{ inputs.name }}
+  cancel-in-progress: false
+
+jobs:
+  create:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            launcher/dist
+            .github
+      - name: 建仓并推送
+        env:
+          GH_TOKEN: ${{ secrets.POOL_TOKEN }}
+          NAME: ${{ inputs.name }}
+          UPSTREAM: ${{ inputs.upstream }}
+          MINUTE: ${{ inputs.minute }}
+          OWNER: ${{ github.repository_owner }}
+        run: |
+          set -euo pipefail
+          [[ "$NAME" =~ ^[A-Za-z0-9._-]+$ && "$NAME" != .* ]] || { echo "非法仓库名"; exit 1; }
+          [[ "$UPSTREAM" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || { echo "非法上游"; exit 1; }
+          [[ "$MINUTE" =~ ^[0-9]+$ && "$MINUTE" -lt 60 ]] || { echo "非法分钟数"; exit 1; }
+          [[ -n "$GH_TOKEN" ]] || { echo "缺少 POOL_TOKEN"; exit 1; }
+          # 同名仓库已存在时可能是账号自己的仓库，绝不往里写（之后还会被当成池仓库删除）。
+          if gh repo view "$OWNER/$NAME" >/dev/null 2>&1; then echo "仓库 $OWNER/$NAME 已存在，拒绝复用"; exit 1; fi
+          gh repo create "$OWNER/$NAME" --public --add-readme
+          gh secret set POOL_TOKEN --repo "$OWNER/$NAME" --body "$GH_TOKEN"
+          dest="$(mktemp -d)"
+          git clone --depth 1 "https://x-access-token:${GH_TOKEN}@github.com/$OWNER/$NAME.git" "$dest"
+          mkdir -p "$dest/launcher/dist" "$dest/.github/workflows" "$dest/.github/pool"
+          cp launcher/dist/* "$dest/launcher/dist/"
+          cp .github/workflows/bootstrap.yml .github/workflows/create-repo.yml "$dest/.github/workflows/"
+          cp .github/pool/sync-upstream.yml "$dest/.github/pool/"
+          sed -e "s#__UPSTREAM__#$UPSTREAM#g" -e "s#__SYNC_MINUTE__#$MINUTE#g" \
+            .github/pool/sync-upstream.yml > "$dest/.github/workflows/sync-upstream.yml"
+          cd "$dest"
+          git add -A
+          if git diff --cached --quiet; then echo "已是最新"; exit 0; fi
+          git -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com \
+            commit -q -m "chore: set up bootstrap"
+          git push -q origin HEAD
